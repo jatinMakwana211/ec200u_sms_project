@@ -1,0 +1,230 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "driver/uart.h"
+#include "driver/gpio.h"
+
+#include "esp_log.h"
+
+#define TAG "EC200U_GPS"
+
+// UART CONFIG (set for your PCB — Sharvi/7Semi reference: TX=17, RX=18, PWRKEY=10)
+#define UART_PORT      UART_NUM_1
+#define UART_TX_PIN    13
+#define UART_RX_PIN    12
+
+#define MODEM_PWRKEY   GPIO_NUM_4
+
+/** UART RX ring (heap); keep moderate — AT replies are small. */
+#define UART_RX_RING   2048
+/**
+ * Modem line buffer: must NOT be a large stack array in app_main (default main stack ~3584 B).
+ */
+#define MODEM_RX_CAP   1024
+static char s_modem_rx[MODEM_RX_CAP];
+
+/** GNSS poll interval while waiting for first fix (Quectel 516 = not fixed yet). */
+#define QGPSLOC_POLL_MS       8000
+/** Extra time after QGPS=1 before first QGPSLOC attempt. */
+#define QGPS_WARMUP_MS        15000
+
+static void modem_send_line(const char *cmd)
+{
+    uart_write_bytes(UART_PORT, cmd, strlen(cmd));
+    uart_write_bytes(UART_PORT, "\r\n", 2);
+    ESP_LOGI(TAG, "SEND: %s", cmd);
+}
+
+static int modem_read(char *buf, size_t cap, int timeout_ms)
+{
+    int len = uart_read_bytes(UART_PORT, (uint8_t *)buf, cap - 1, pdMS_TO_TICKS(timeout_ms));
+    if (len > 0) {
+        buf[len] = '\0';
+        return len;
+    }
+    buf[0] = '\0';
+    return 0;
+}
+
+/* Lat token e.g. "3143.2951N" -> decimal deg; lon "11713.0655E" uses deg = floor(dm/100). */
+static int nmea_dm_token_to_deg(const char *tok, double *out_deg)
+{
+    size_t n = strlen(tok);
+    if (n < 4) {
+        return -1;
+    }
+    char hemi = (char)toupper((unsigned char)tok[n - 1]);
+    double sign = 1.0;
+    if (hemi == 'S' || hemi == 'W') {
+        sign = -1.0;
+    } else if (hemi != 'N' && hemi != 'E') {
+        return -1;
+    }
+    char num[24];
+    if (n - 1 >= sizeof(num)) {
+        return -1;
+    }
+    memcpy(num, tok, n - 1);
+    num[n - 1] = '\0';
+    double dm = strtod(num, NULL);
+    double deg_int = floor(dm / 100.0);
+    double min_frac = dm - deg_int * 100.0;
+    *out_deg = sign * (deg_int + min_frac / 60.0);
+    return 0;
+}
+
+/**
+ * Parse +QGPSLOC from AT+QGPSLOC=2 (signed decimal) or =0 (ddmm.mmmmN / dddmm.mmmmE).
+ * Returns true if latitude/longitude were filled.
+ */
+static bool parse_qgpsloc(const char *resp, double *lat, double *lon, char *utc, size_t utc_sz)
+{
+    const char *p = strstr(resp, "+QGPSLOC:");
+    if (!p) {
+        return false;
+    }
+    p += strlen("+QGPSLOC:");
+    while (*p == ' ' || *p == ':') {
+        p++;
+    }
+    if (*p == '\0' || *p == '\r' || *p == '\n') {
+        return false;
+    }
+
+    char utcbuf[32];
+    char lat_tok[24];
+    char lon_tok[24];
+
+    /* Mode 0: UTC, ddmm.mmmmN/S, dddmm.mmmmE/W */
+    if (sscanf(p, "%31[^,],%23[^,],%23[^,]", utcbuf, lat_tok, lon_tok) == 3) {
+        size_t ln = strlen(lat_tok);
+        size_t le = strlen(lon_tok);
+        char hlat = ln ? (char)toupper((unsigned char)lat_tok[ln - 1]) : 0;
+        char hlon = le ? (char)toupper((unsigned char)lon_tok[le - 1]) : 0;
+        if ((hlat == 'N' || hlat == 'S') && (hlon == 'E' || hlon == 'W')) {
+            snprintf(utc, utc_sz, "%s", utcbuf);
+            if (nmea_dm_token_to_deg(lat_tok, lat) == 0 && nmea_dm_token_to_deg(lon_tok, lon) == 0) {
+                return true;
+            }
+        }
+    }
+
+    /* Mode 2: UTC, (-)dd.ddddd, (-)ddd.ddddd */
+    double la = 0.0;
+    double lo = 0.0;
+    if (sscanf(p, "%31[^,],%lf,%lf", utcbuf, &la, &lo) == 3 && fabs(la) <= 90.0 && fabs(lo) <= 180.0) {
+        snprintf(utc, utc_sz, "%s", utcbuf);
+        *lat = la;
+        *lon = lo;
+        return true;
+    }
+
+    return false;
+}
+
+static void log_modem_rx(const char *data)
+{
+    if (data[0] != '\0') {
+        /* Avoid huge printf temp buffers on the stack. */
+        const size_t max_show = 400;
+        size_t len = strlen(data);
+        if (len > max_show) {
+            ESP_LOGI(TAG, "RECV (%u bytes, first %u chars):\n%.*s",
+                     (unsigned)len, (unsigned)max_show, (int)max_show, data);
+        } else {
+            ESP_LOGI(TAG, "RECV:\n%s", data);
+        }
+    } else {
+        ESP_LOGE(TAG, "NO RESPONSE");
+    }
+}
+
+void app_main(void)
+{
+    uart_config_t uart_config = {
+        .baud_rate = 115200,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    uart_driver_install(UART_PORT, UART_RX_RING, 0, 0, NULL, 0);
+    uart_param_config(UART_PORT, &uart_config);
+    uart_set_pin(UART_PORT, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    ESP_LOGI(TAG, "UART INITIALIZED (TX=%d RX=%d)", UART_TX_PIN, UART_RX_PIN);
+
+    gpio_reset_pin(MODEM_PWRKEY);
+    gpio_set_direction(MODEM_PWRKEY, GPIO_MODE_OUTPUT);
+
+    ESP_LOGI(TAG, "POWERING MODEM...");
+    gpio_set_level(MODEM_PWRKEY, 1);
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    gpio_set_level(MODEM_PWRKEY, 0);
+    vTaskDelay(pdMS_TO_TICKS(5000));
+
+    ESP_LOGI(TAG, "MODEM STARTED");
+
+    modem_send_line("AT");
+    modem_read(s_modem_rx, MODEM_RX_CAP, 5000);
+    log_modem_rx(s_modem_rx);
+
+    modem_send_line("AT+CPIN?");
+    modem_read(s_modem_rx, MODEM_RX_CAP, 5000);
+    log_modem_rx(s_modem_rx);
+    if (strstr(s_modem_rx, "+CME ERROR: 10")) {
+        ESP_LOGW(TAG, "SIM not ready (CME 10). Insert SIM for network/SMS; GNSS can still fix with sky view.");
+    }
+
+    modem_send_line("AT+CSQ");
+    modem_read(s_modem_rx, MODEM_RX_CAP, 5000);
+    log_modem_rx(s_modem_rx);
+
+    modem_send_line("AT+QGPS=1");
+    modem_read(s_modem_rx, MODEM_RX_CAP, 5000);
+    log_modem_rx(s_modem_rx);
+
+    modem_send_line("AT+QGPSCFG=\"gnssconfig\",5");
+    modem_read(s_modem_rx, MODEM_RX_CAP, 5000);
+    log_modem_rx(s_modem_rx);
+
+    ESP_LOGI(TAG, "GNSS on: connect GNSS antenna, place module with sky view. "
+                 "516 = no fix yet; first fix often 30–120+ s.");
+
+    vTaskDelay(pdMS_TO_TICKS(QGPS_WARMUP_MS));
+    uart_flush_input(UART_PORT);
+
+    while (1) {
+        modem_send_line("AT+QGPSLOC=2");
+        modem_read(s_modem_rx, MODEM_RX_CAP, 8000);
+        log_modem_rx(s_modem_rx);
+
+        if (strstr(s_modem_rx, "+CMS ERROR: 516") || strstr(s_modem_rx, "+CME ERROR: 516")) {
+            ESP_LOGW(TAG, "516 = not fixed yet — waiting for satellites (poll every %d ms).",
+                     QGPSLOC_POLL_MS);
+        }
+
+        double lat = 0.0;
+        double lon = 0.0;
+        char utc[32] = { 0 };
+        if (parse_qgpsloc(s_modem_rx, &lat, &lon, utc, sizeof(utc))) {
+            ESP_LOGI(TAG, "========================");
+            ESP_LOGI(TAG, "Latitude  : %.6f", lat);
+            ESP_LOGI(TAG, "Longitude : %.6f", lon);
+            ESP_LOGI(TAG, "UTC Time  : %s", utc);
+            ESP_LOGI(TAG, "========================");
+        } else if (strstr(s_modem_rx, "+QGPSLOC:") && strstr(s_modem_rx, ",,,")) {
+            ESP_LOGW(TAG, "+QGPSLOC empty fields — still acquiring fix.");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(QGPSLOC_POLL_MS));
+    }
+}

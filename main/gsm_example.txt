@@ -1,0 +1,144 @@
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "driver/uart.h"
+
+#include "esp_log.h"
+
+#define UART_PORT          UART_NUM_1
+#define UART_TX_PIN        17
+#define UART_RX_PIN        18
+#define UART_BAUD_RATE     115200
+
+#define BUF_SIZE           4096
+
+static const char *TAG = "EC200U_SMS";
+
+static void send_at_command(const char *cmd)
+{
+    char command[256];
+
+    snprintf(command, sizeof(command), "%s\r\n", cmd);
+
+    uart_write_bytes(UART_PORT, command, strlen(command));
+
+    ESP_LOGI(TAG, "SEND: %s", cmd);
+
+    vTaskDelay(pdMS_TO_TICKS(1500));
+}
+
+void modem_init()
+{
+    uart_config_t uart_config = {
+        .baud_rate = UART_BAUD_RATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    uart_driver_install(
+        UART_PORT,
+        BUF_SIZE * 2,
+        0,
+        0,
+        NULL,
+        0
+    );
+
+    uart_param_config(UART_PORT, &uart_config);
+
+    uart_set_pin(
+        UART_PORT,
+        UART_TX_PIN,
+        UART_RX_PIN,
+        UART_PIN_NO_CHANGE,
+        UART_PIN_NO_CHANGE
+    );
+}
+
+void sms_task(void *pvParameters)
+{
+    uint8_t *data = (uint8_t *) malloc(BUF_SIZE);
+
+    while (1)
+    {
+        memset(data, 0, BUF_SIZE);
+
+        send_at_command("AT+CMGL=\"REC UNREAD\"");
+
+        int len = uart_read_bytes(
+            UART_PORT,
+            data,
+            BUF_SIZE - 1,
+            pdMS_TO_TICKS(3000)
+        );
+
+        if (len > 0)
+        {
+            data[len] = '\0';
+
+            printf("\n================ SMS DATA ================\n");
+            printf("%s\n", (char *)data);
+            printf("==========================================\n");
+
+            if (strstr((char *)data, "+CMGL:"))
+            {
+                ESP_LOGI(TAG, "New SMS Received");
+
+                send_at_command("AT+CMGD=1,4");
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
+void app_main(void)
+{
+    modem_init();
+
+    ESP_LOGI(TAG, "Waiting modem boot...");
+
+    vTaskDelay(pdMS_TO_TICKS(15000));
+
+    send_at_command("AT");
+
+    send_at_command("ATE0");
+
+    send_at_command("ATI");
+
+    send_at_command("AT+CPIN?");
+
+    send_at_command("AT+CSQ");
+
+    send_at_command("AT+CREG?");
+
+    send_at_command("AT+CGATT?");
+
+    send_at_command("AT+CMGF=1");
+
+    send_at_command("AT+CSCS=\"GSM\"");
+
+    send_at_command("AT+CPMS=\"SM\",\"SM\",\"SM\"");
+
+    send_at_command("AT+CMGD=1,4");
+
+    send_at_command("AT+CMGL=\"ALL\"");
+
+    xTaskCreate(
+        sms_task,
+        "sms_task",
+        4096,
+        NULL,
+        5,
+        NULL
+    );
+
+    ESP_LOGI(TAG, "Waiting for SMS...");
+}

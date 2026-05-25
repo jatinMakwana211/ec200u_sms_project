@@ -1,0 +1,18 @@
+{
+  "idf.currentSetup": "C:\\Users\\Hp\\esp\\v5.4.3\\esp-idf",
+  "idf.openOcdConfigs": [
+    "interface/ftdi/esp_ftdi.cfg",
+    "target/esp32s3.cfg"
+  ],
+  "idf.customExtraVars": {
+    "IDF_TARGET": "esp32s3"
+  },
+  "clangd.path": "C:\\Users\\Hp\\.espressif\\tools\\esp-clang\\esp-18.1.2_20240912\\esp-clang\\bin\\clangd.exe",
+  "clangd.arguments": [
+    "--background-index",
+    "--query-driver=**",
+    "--compile-commands-dir=c:\\Users\\Hp\\Downloads\\ec200u_sms_project\\build"
+  ],
+  "idf.portWin": "COM6",
+  "idf.flashType": "UART"
+}
