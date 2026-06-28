@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_mac.h"
+#include "esp_err.h"
 
 #define TAG "EC200U_MQTT"
 
@@ -67,12 +68,75 @@ static char s_device_mac[32];
 static char s_mqtt_topic[64];
 static char s_mqtt_client_id[64];
 static void mqtt_check_incoming(void);
-static void process_mqtt_command(const char *data);
+static bool mqtt_is_pump_start_cmd(const char *data);
+static bool mqtt_is_pump_stop_cmd(const char *data);
+static bool mqtt_parse_pump_timer_cmd(const char *data, int *minutes_out);
 static bool mqtt_publish_payload(const char *payload);
 static bool mqtt_publish_to_topic(const char *topic, const char *payload);
 static void publish_pump_response(const char *response);
+static void flow_sensor_init(void);
+static void flow_monitor_task(void *arg);
+static void flow_check_start(void);
+static void flow_check_stop(void);
+static void flow_check_finalize(void);
+static void flow_rating_queue_publish(float rate_lpm);
+static void start_pump_pulse(void);
+static void stop_pump_pulse(void);
+static void pump_timer_start(int minutes);
+static void pump_timer_cancel(void);
+static void pump_timer_check(void);
+static void publish_timer_status(const char *status, int remaining_sec);
 
-#define MOTOR_RELAY_PIN GPIO_NUM_5
+/* ================= RELAY CONFIG =================
+   Two channel relay module:
+   RELAY1_GPIO = START motor button relay
+   RELAY2_GPIO = STOP motor button relay
+
+   Most relay modules are ACTIVE LOW:
+   gpio_set_level(pin, 0) = relay ON
+   gpio_set_level(pin, 1) = relay OFF
+*/
+#define RELAY1_GPIO GPIO_NUM_14
+#define RELAY2_GPIO GPIO_NUM_21
+#define RELAY_PULSE_MS 1300
+
+/* ================= FLOW SENSOR CONFIG =================
+   Flow sensor connected on GPIO 13.
+   Pulse counting is done using GPIO interrupt.
+   Flow checking runs in separate FreeRTOS task, so MQTT loop is NOT blocked.
+*/
+#define FLOW_SENSOR_GPIO GPIO_NUM_13
+#define FLOW_MIN_RATE_LPM 0.5f
+#define FLOW_RATING_PUBLISH_INTERVAL_SEC 5
+
+static volatile uint32_t s_flow_pulse_count = 0;
+static bool s_flow_check_active = false;
+static int s_flow_check_timer_sec = 0;
+static int s_flow_rating_publish_sec = 0;
+static float s_flow_rate = 0.0f;
+static float s_max_flow_rate = 0.0f;
+static int64_t s_last_pump_command_us = 0;
+static bool s_flow_response_pending = false;
+static char s_flow_response_payload[160] = {0};
+static bool s_flow_rating_pending = false;
+static char s_flow_rating_payload[128] = {0};
+
+/* ================= PUMP TIMER CONFIG =================
+   MQTT command format supported:
+   1) Raw payload / message text: settimer**10
+   2) JSON payload msg field    : {"screen":"PumpControl","msg":"settimer**10"}
+
+   On timer command, START relay is pulsed immediately.
+   After timer minutes complete, STOP relay is pulsed automatically.
+*/
+#define PUMP_TIMER_MIN_MINUTES 1
+#define PUMP_TIMER_MAX_MINUTES 1440
+#define PUMP_TIMER_STATUS_INTERVAL_SEC 5
+
+static bool s_pump_timer_active = false;
+static int s_pump_timer_total_minutes = 0;
+static int64_t s_pump_timer_end_us = 0;
+static int64_t s_pump_timer_last_status_us = 0;
 
 /* ================= BASIC MODEM FUNCTIONS ================= */
 
@@ -771,90 +835,390 @@ static bool mqtt_publish_payload(const char *payload)
     return mqtt_publish_to_topic(s_mqtt_topic, payload);
 }
 
+static bool mqtt_is_own_status_echo(const char *data)
+{
+    return data &&
+           strstr(data, "+QMTRECV:") &&
+           strstr(data, "\"status\":\"online\"");
+}
+
+static bool mqtt_is_pump_start_cmd(const char *data)
+{
+    return data &&
+           strstr(data, "+QMTRECV:") &&
+           strstr(data, "\"screen\":\"PumpControl\"") &&
+           (strstr(data, "\"msg\":\"Startmoter\"") ||
+            strstr(data, "\"msg\":\"Startmotor\""));
+}
+
+static bool mqtt_is_pump_stop_cmd(const char *data)
+{
+    return data &&
+           strstr(data, "+QMTRECV:") &&
+           strstr(data, "\"screen\":\"PumpControl\"") &&
+           (strstr(data, "\"msg\":\"Stopmoter\"") ||
+            strstr(data, "\"msg\":\"Stopmotor\""));
+}
+
+static bool mqtt_parse_pump_timer_cmd(const char *data, int *minutes_out)
+{
+    if (!data || !minutes_out || !strstr(data, "+QMTRECV:")) {
+        return false;
+    }
+
+    const char *p = strstr(data, "settimer**");
+    if (!p) {
+        return false;
+    }
+
+    p += strlen("settimer**");
+
+    int minutes = 0;
+    while (*p >= '0' && *p <= '9') {
+        minutes = (minutes * 10) + (*p - '0');
+        p++;
+    }
+
+    if (minutes < PUMP_TIMER_MIN_MINUTES || minutes > PUMP_TIMER_MAX_MINUTES) {
+        ESP_LOGW(TAG, "Invalid timer minutes received: %d", minutes);
+        return false;
+    }
+
+    *minutes_out = minutes;
+    return true;
+}
+
 static void mqtt_check_incoming(void)
 {
-    int len = uart_read_bytes(
-        UART_PORT,
-        (uint8_t *)s_modem_rx,
-        MODEM_RX_CAP - 1,
-        pdMS_TO_TICKS(100)
-    );
+    size_t avail = 0;
 
+    uart_get_buffered_data_len(UART_PORT, &avail);
+    if (avail == 0) {
+        return;
+    }
+
+    int len = modem_read(s_modem_rx, MODEM_RX_CAP, 500);
     if (len <= 0) {
         return;
     }
 
-    s_modem_rx[len] = '\0';
-
     ESP_LOGI(TAG, "MQTT / MODEM URC:\n%s", s_modem_rx);
 
+    if (!strstr(s_modem_rx, "+QMTRECV:")) {
+        /* fall through to other URC handlers below */
+    } else if (mqtt_is_own_status_echo(s_modem_rx)) {
+        ESP_LOGD(TAG, "Ignoring own online status MQTT echo");
+        return;
+    } else if (mqtt_is_pump_start_cmd(s_modem_rx)) {
+        ESP_LOGI(TAG, "START MOTOR COMMAND RECEIVED");
+        ESP_LOGI(TAG, "%s", s_modem_rx);
+
+        s_last_pump_command_us = esp_timer_get_time();
+        pump_timer_cancel();
+        start_pump_pulse();
+        flow_check_start();
+
+        ESP_LOGI(TAG, "START MOTOR RELAY PULSE DONE");
+        ESP_LOGI(TAG, "FLOW DETECTION STARTED (runs until Stopmoter command)");
+
+        publish_pump_response("Moter start command received, flow checking started");
+        return;
+    } else if (mqtt_is_pump_stop_cmd(s_modem_rx)) {
+        ESP_LOGI(TAG, "STOP MOTOR COMMAND RECEIVED");
+        ESP_LOGI(TAG, "%s", s_modem_rx);
+
+        s_last_pump_command_us = esp_timer_get_time();
+        pump_timer_cancel();
+        stop_pump_pulse();
+        flow_check_stop();
+
+        ESP_LOGI(TAG, "STOP MOTOR RELAY PULSE DONE");
+        ESP_LOGI(TAG, "FLOW DETECTION STOPPED");
+
+        publish_timer_status("cancelled", 0);
+        publish_pump_response("Moter stop command received, flow checking stopped");
+        return;
+    } else {
+        int timer_minutes = 0;
+        if (mqtt_parse_pump_timer_cmd(s_modem_rx, &timer_minutes)) {
+            ESP_LOGI(TAG, "PUMP TIMER COMMAND RECEIVED: %d minute(s)", timer_minutes);
+            ESP_LOGI(TAG, "%s", s_modem_rx);
+
+            pump_timer_start(timer_minutes);
+            return;
+        }
+    }
+
     if (strstr(s_modem_rx, "+QMTRECV:")) {
-        process_mqtt_command(s_modem_rx);
+        ESP_LOGD(TAG, "Ignoring unrelated MQTT message");
+        return;
     }
 
     if (strstr(s_modem_rx, "+QMTSTAT:")) {
         ESP_LOGW(TAG, "MQTT status changed. Reconnecting...");
         mqtt_close_client();
+        return;
     }
 
     if (strstr(s_modem_rx, "+QIURC: \"pdpdeact\"")) {
         ESP_LOGW(TAG, "PDP deactivated by network");
         s_pdp_active = false;
         mqtt_close_client();
+        return;
     }
 }
 
-static void motor_start(void)
+static void IRAM_ATTR flow_pulse_isr(void *arg)
 {
-    gpio_set_level(MOTOR_RELAY_PIN, 1);
-    ESP_LOGI(TAG, "PUMP MOTOR STARTED");
+    s_flow_pulse_count++;
 }
 
-static void motor_stop(void)
+static void flow_sensor_init(void)
 {
-    gpio_set_level(MOTOR_RELAY_PIN, 0);
-    ESP_LOGI(TAG, "PUMP MOTOR STOPPED");
+    gpio_config_t flow_io = {
+        .pin_bit_mask = (1ULL << FLOW_SENSOR_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_POSEDGE
+    };
+
+    gpio_config(&flow_io);
+
+    esp_err_t err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "gpio_install_isr_service failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    gpio_isr_handler_add(FLOW_SENSOR_GPIO, flow_pulse_isr, NULL);
+
+    ESP_LOGI(TAG, "FLOW SENSOR INITIALIZED GPIO=%d", FLOW_SENSOR_GPIO);
 }
 
-static void process_mqtt_command(const char *data)
+static void flow_check_finalize(void)
 {
-    if (!data) {
+    char response_payload[160];
+
+    if (s_max_flow_rate > FLOW_MIN_RATE_LPM) {
+        snprintf(
+            response_payload,
+            sizeof(response_payload),
+            "Water pump starting successfully | Max Flow: %.2f L/min",
+            s_max_flow_rate
+        );
+    } else {
+        snprintf(
+            response_payload,
+            sizeof(response_payload),
+            "Water pump starting FAIL | No water flow | Max Flow: %.2f L/min",
+            s_max_flow_rate
+        );
+    }
+
+    ESP_LOGI("FLOW", "Flow Check Completed: %s", response_payload);
+
+    strncpy(s_flow_response_payload, response_payload, sizeof(s_flow_response_payload) - 1);
+    s_flow_response_payload[sizeof(s_flow_response_payload) - 1] = '\0';
+    s_flow_response_pending = true;
+}
+
+static void flow_rating_queue_publish(float rate_lpm)
+{
+    snprintf(
+        s_flow_rating_payload,
+        sizeof(s_flow_rating_payload),
+        "{\"flowsensor\":\"rattingsending\",\"rating\":\"%.2f L/min\"}",
+        rate_lpm
+    );
+
+    s_flow_rating_pending = true;
+}
+
+static void flow_check_start(void)
+{
+    s_flow_response_pending = false;
+    s_flow_response_payload[0] = '\0';
+    s_flow_rating_pending = false;
+    s_flow_rating_payload[0] = '\0';
+    s_flow_check_active = false;
+    s_flow_check_timer_sec = 0;
+    s_flow_rating_publish_sec = 0;
+    s_flow_rate = 0.0f;
+    s_max_flow_rate = 0.0f;
+    s_flow_pulse_count = 0;
+
+    s_flow_check_active = true;
+    flow_rating_queue_publish(0.0f);
+}
+
+static void flow_check_stop(void)
+{
+    if (!s_flow_check_active) {
+        ESP_LOGW("FLOW", "Stop requested but flow detection was not active");
         return;
     }
 
-    if (!strstr(data, "+QMTRECV:")) {
+    s_flow_check_active = false;
+    s_flow_rating_pending = false;
+    flow_check_finalize();
+
+    s_flow_check_timer_sec = 0;
+    s_flow_rating_publish_sec = 0;
+    s_flow_rate = 0.0f;
+    s_flow_pulse_count = 0;
+}
+
+static void flow_monitor_task(void *arg)
+{
+    while (1) {
+        if (s_flow_check_active) {
+            uint32_t pulses = s_flow_pulse_count;
+            s_flow_pulse_count = 0;
+
+            /* YF-S201 common formula: Pulse frequency / 7.5 = L/min */
+            s_flow_rate = pulses / 7.5f;
+
+            if (s_flow_rate > s_max_flow_rate) {
+                s_max_flow_rate = s_flow_rate;
+            }
+
+            s_flow_check_timer_sec++;
+
+            ESP_LOGI("FLOW", "Flow: %.2f L/min | Max: %.2f | Running: %d sec",
+                     s_flow_rate,
+                     s_max_flow_rate,
+                     s_flow_check_timer_sec);
+
+            s_flow_rating_publish_sec++;
+            if (s_flow_rating_publish_sec >= FLOW_RATING_PUBLISH_INTERVAL_SEC) {
+                s_flow_rating_publish_sec = 0;
+                flow_rating_queue_publish(s_flow_rate);
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void start_pump_pulse(void)
+{
+    ESP_LOGI(TAG, "START MOTOR RELAY PULSE ON GPIO=%d", RELAY1_GPIO);
+
+    /* Keep STOP relay OFF before START pulse */
+    gpio_set_level(RELAY2_GPIO, 1);
+
+    gpio_set_level(RELAY1_GPIO, 0);           // relay ON / button press
+    vTaskDelay(pdMS_TO_TICKS(RELAY_PULSE_MS));
+    gpio_set_level(RELAY1_GPIO, 1);           // relay OFF / button release
+
+    ESP_LOGI(TAG, "START MOTOR RELAY PULSE DONE");
+}
+
+static void stop_pump_pulse(void)
+{
+    ESP_LOGI(TAG, "STOP MOTOR RELAY PULSE ON GPIO=%d", RELAY2_GPIO);
+
+    /* Keep START relay OFF before STOP pulse */
+    gpio_set_level(RELAY1_GPIO, 1);
+
+    gpio_set_level(RELAY2_GPIO, 0);           // relay ON / button press
+    vTaskDelay(pdMS_TO_TICKS(RELAY_PULSE_MS));
+    gpio_set_level(RELAY2_GPIO, 1);           // relay OFF / button release
+
+    ESP_LOGI(TAG, "STOP MOTOR RELAY PULSE DONE");
+}
+
+static void publish_timer_status(const char *status, int remaining_sec)
+{
+    char payload[192];
+
+    if (remaining_sec < 0) {
+        remaining_sec = 0;
+    }
+
+    snprintf(
+        payload,
+        sizeof(payload),
+        "{\"timer_status\":\"%s\",\"timer_minutes\":%d,\"remaining_sec\":%d,\"motor_status\":\"%s\"}",
+        status ? status : "unknown",
+        s_pump_timer_total_minutes,
+        remaining_sec,
+        s_pump_timer_active ? "running" : "stopped"
+    );
+
+    ESP_LOGI(TAG, "PUBLISH TIMER STATUS: %s", payload);
+    mqtt_publish_to_topic(MQTT_RESPONSE_TOPIC, payload);
+}
+
+static void pump_timer_cancel(void)
+{
+    if (!s_pump_timer_active) {
         return;
     }
 
-    ESP_LOGI(TAG, "MQTT MESSAGE RECEIVED ON SERIAL MONITOR");
-    ESP_LOGI(TAG, "%s", data);
+    s_pump_timer_active = false;
+    s_pump_timer_end_us = 0;
+    s_pump_timer_last_status_us = 0;
+    s_pump_timer_total_minutes = 0;
+}
 
-    /*
-       Your JSON command:
-       {"screen":"PumpControl","msg":"Startmoter"}
-       {"screen":"PumpControl","msg":"Stopmoter"}
-
-       Note: Your spelling is "Startmoter" / "Stopmoter",
-       so code supports same spelling.
-    */
-
-    if (strstr(data, "\"screen\":\"PumpControl\"") &&
-        (strstr(data, "\"msg\":\"Startmoter\"") || strstr(data, "\"msg\":\"Startmotor\""))) {
-
-        motor_start();
-        publish_pump_response("Moter start successfully");
+static void pump_timer_start(int minutes)
+{
+    if (minutes < PUMP_TIMER_MIN_MINUTES || minutes > PUMP_TIMER_MAX_MINUTES) {
+        publish_pump_response("Invalid timer value. Use settimer**minutes, example settimer**10");
         return;
     }
 
-    if (strstr(data, "\"screen\":\"PumpControl\"") &&
-        (strstr(data, "\"msg\":\"Stopmoter\"") || strstr(data, "\"msg\":\"Stopmotor\""))) {
+    s_last_pump_command_us = esp_timer_get_time();
 
-        motor_stop();
-        publish_pump_response("Moter Stop successfully");
+    /* If old timer is already active, replace it with new timer. */
+    s_pump_timer_active = false;
+    s_pump_timer_total_minutes = minutes;
+    s_pump_timer_end_us = esp_timer_get_time() + ((int64_t)minutes * 60LL * 1000000LL);
+    s_pump_timer_last_status_us = 0;
+    s_pump_timer_active = true;
+
+    start_pump_pulse();
+    flow_check_start();
+
+    publish_timer_status("started", minutes * 60);
+    publish_pump_response("Timer started, motor started automatically");
+}
+
+static void pump_timer_check(void)
+{
+    if (!s_pump_timer_active) {
         return;
     }
 
-    ESP_LOGW(TAG, "Unknown MQTT command received");
+    int64_t now_us = esp_timer_get_time();
+    int remaining_sec = (int)((s_pump_timer_end_us - now_us + 999999LL) / 1000000LL);
+
+    if (remaining_sec <= 0) {
+        ESP_LOGI(TAG, "PUMP TIMER COMPLETED. AUTO STOPPING MOTOR.");
+
+        s_last_pump_command_us = now_us;
+        s_pump_timer_active = false;
+
+        stop_pump_pulse();
+        flow_check_stop();
+
+        publish_timer_status("completed", 0);
+        publish_pump_response("Timer completed, motor stopped automatically");
+
+        s_pump_timer_total_minutes = 0;
+        s_pump_timer_end_us = 0;
+        s_pump_timer_last_status_us = 0;
+        return;
+    }
+
+    if (s_pump_timer_last_status_us == 0 ||
+        (now_us - s_pump_timer_last_status_us) >=
+        ((int64_t)PUMP_TIMER_STATUS_INTERVAL_SEC * 1000000LL)) {
+        s_pump_timer_last_status_us = now_us;
+        publish_timer_status("running", remaining_sec);
+    }
 }
 
 static void publish_pump_response(const char *response)
@@ -919,11 +1283,19 @@ void app_main(void)
     gpio_reset_pin(MODEM_PWRKEY);
     gpio_set_direction(MODEM_PWRKEY, GPIO_MODE_OUTPUT);
 
-    gpio_reset_pin(MOTOR_RELAY_PIN);
-    gpio_set_direction(MOTOR_RELAY_PIN, GPIO_MODE_OUTPUT);
-    gpio_set_level(MOTOR_RELAY_PIN, 0);
+    gpio_reset_pin(RELAY1_GPIO);
+    gpio_set_direction(RELAY1_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(RELAY1_GPIO, 1);   // relay OFF because relay is active LOW
 
-    ESP_LOGI(TAG, "MOTOR RELAY GPIO INITIALIZED PIN=%d", MOTOR_RELAY_PIN);
+    gpio_reset_pin(RELAY2_GPIO);
+    gpio_set_direction(RELAY2_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(RELAY2_GPIO, 1);   // relay OFF because relay is active LOW
+
+    ESP_LOGI(TAG, "START RELAY GPIO INITIALIZED PIN=%d", RELAY1_GPIO);
+    ESP_LOGI(TAG, "STOP  RELAY GPIO INITIALIZED PIN=%d", RELAY2_GPIO);
+
+    flow_sensor_init();
+    xTaskCreate(flow_monitor_task, "flow_monitor_task", 4096, NULL, 5, NULL);
 
     ESP_LOGI(TAG, "POWERING MODEM...");
 
@@ -980,12 +1352,47 @@ void app_main(void)
 
     while (1) {
         mqtt_check_incoming();
+        pump_timer_check();
 
         int64_t now_us = esp_timer_get_time();
 
-        if (last_pub_us == 0 ||
-            (now_us - last_pub_us) >=
-            (int64_t)MQTT_PUBLISH_INTERVAL_MS * 1000) {
+        if (s_flow_rating_pending && s_flow_check_active) {
+            char rating_payload[128];
+
+            strncpy(rating_payload, s_flow_rating_payload, sizeof(rating_payload) - 1);
+            rating_payload[sizeof(rating_payload) - 1] = '\0';
+
+            s_flow_rating_pending = false;
+
+            ESP_LOGI(TAG, "PUBLISH FLOW RATING: %s", rating_payload);
+            if (mqtt_publish_payload(rating_payload)) {
+                last_pub_us = now_us;
+            }
+        }
+
+        if (s_flow_response_pending) {
+            char flow_response_copy[160];
+
+            strncpy(flow_response_copy, s_flow_response_payload, sizeof(flow_response_copy) - 1);
+            flow_response_copy[sizeof(flow_response_copy) - 1] = '\0';
+
+            s_flow_response_pending = false;
+            s_flow_response_payload[0] = '\0';
+
+            ESP_LOGI(TAG, "PUBLISH FLOW RESULT RESPONSE: %s", flow_response_copy);
+            publish_pump_response(flow_response_copy);
+            last_pub_us = now_us;
+        }
+
+        bool recently_handled_pump_command =
+            s_flow_check_active ||
+            ((s_last_pump_command_us > 0) &&
+             ((now_us - s_last_pump_command_us) < 3000000LL));
+
+        if (!recently_handled_pump_command &&
+            (last_pub_us == 0 ||
+             (now_us - last_pub_us) >=
+             (int64_t)MQTT_PUBLISH_INTERVAL_MS * 1000)) {
 
             char payload[256];
 
