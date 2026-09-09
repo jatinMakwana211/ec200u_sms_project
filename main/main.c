@@ -37,7 +37,6 @@ For Jio, IPv4v6 is usually better.
 #define QIDEACT_READ_MS      15000
 
 /* ================= MQTT CONFIG ================= */
-
 #define MQTT_HOST      "nodered-mqtt.bonrix.in"
 #define MQTT_PORT      21883
 #define MQTT_USERNAME  "nxon"
@@ -53,7 +52,7 @@ For Jio, IPv4v6 is usually better.
    MQTT command to trigger OTA: OTA-Update
    Firmware URL is downloaded through EC200U HTTP/HTTPS AT commands.
    ESP-IDF writes the received binary into the inactive OTA partition
-   and then changes boot partition for next restart.
+   and then changes boot parti tion for next restart.
 */
 #define OTA_FIRMWARE_URL          "https://mysocietyfunds.com/ec200u_sms_project.bin"
 #define OTA_HTTP_GET_TIMEOUT_SEC  120
@@ -65,13 +64,13 @@ For Jio, IPv4v6 is usually better.
 /* ================= UART / MODEM CONFIG ================= */
 
 #define UART_PORT      UART_NUM_1
-#define UART_TX_PIN    17
-#define UART_RX_PIN    18
+#define UART_TX_PIN    18
+#define UART_RX_PIN    17
 
 #define MODEM_PWRKEY   GPIO_NUM_4
 
 #define UART_RX_RING   4096
-#define MODEM_RX_CAP   4096
+#define MODEM_RX_CAP   4096 
 
 static char s_modem_rx[MODEM_RX_CAP];
 static char s_at_line[512];
@@ -129,8 +128,8 @@ static bool mqtt_close_client(void);
    gpio_set_level(pin, 0) = relay ON
    gpio_set_level(pin, 1) = relay OFF
 */
-#define RELAY1_GPIO GPIO_NUM_14
-#define RELAY2_GPIO GPIO_NUM_21
+#define RELAY1_GPIO GPIO_NUM_21
+#define RELAY2_GPIO GPIO_NUM_14
 #define RELAY_PULSE_MS 1300
 
 /* ================= FLOW SENSOR CONFIG =================
